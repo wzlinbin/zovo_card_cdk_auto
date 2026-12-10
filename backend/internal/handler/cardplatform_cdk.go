@@ -95,10 +95,9 @@ func CardPlatformBalance(c *gin.Context) {
 	c.JSON(http.StatusOK, bal)
 }
 
-// issueProduct 发码产品线：显式传入优先（只认 gpt / x / grok），否则按档位键推断。
+// issueProduct 发码产品线：显式传入优先（gpt / x / grok / claude / gemini / devin / nous），否则按档位键推断。
 func issueProduct(explicit, plan string) string {
-	switch p := strings.ToLower(strings.TrimSpace(explicit)); p {
-	case "gpt", "x", "grok":
+	if p := strings.ToLower(strings.TrimSpace(explicit)); cardplatform.IsDirectProduct(p) {
 		return p
 	}
 	if cardplatform.IsXPremiumPlan(plan) {
@@ -106,6 +105,18 @@ func issueProduct(explicit, plan string) string {
 	}
 	if cardplatform.IsGrokPlan(plan) {
 		return "grok"
+	}
+	if cardplatform.IsClaudePlan(plan) {
+		return "claude"
+	}
+	if cardplatform.IsGeminiPlan(plan) {
+		return "gemini"
+	}
+	if cardplatform.IsDevinPlan(plan) {
+		return "devin"
+	}
+	if cardplatform.IsNousPlan(plan) {
+		return "nous"
 	}
 	return "gpt"
 }
@@ -115,7 +126,7 @@ func issueProduct(explicit, plan string) string {
 func CardPlatformIssueCDKs(c *gin.Context) {
 	var req struct {
 		Plan string `json:"plan"`
-		// Product gpt / x / grok。不传按档位键推断（老前端只传 plan）。
+		// Product gpt / x / grok / claude / gemini / devin / nous。不传按档位键推断（老前端只传 plan）。
 		Product          string `json:"product"`
 		Count            int    `json:"count"`
 		FundingConfirmed bool   `json:"funding_confirmed"`
@@ -145,6 +156,18 @@ func CardPlatformIssueCDKs(c *gin.Context) {
 	product := issueProduct(req.Product, plan)
 	if product == "grok" {
 		plan = cardplatform.GrokBarePlan(plan)
+	}
+	if product == "claude" {
+		plan = cardplatform.ClaudeBarePlan(plan)
+	}
+	if product == "gemini" {
+		plan = cardplatform.GeminiBarePlan(plan)
+	}
+	if product == "devin" {
+		plan = cardplatform.DevinBarePlan(plan)
+	}
+	if product == "nous" {
+		plan = cardplatform.NousBarePlan(plan)
 	}
 	if cli := cardplatform.NewFromSettings(); cli != nil {
 		if plans, err := cli.GetPlans(c.Request.Context(), product); err == nil && plans != nil && len(plans.Plans) > 0 {
@@ -189,7 +212,17 @@ func CardPlatformIssueCDKs(c *gin.Context) {
 	var issuePrefs []cardplatform.IssueCardPref
 	pref, hasSitePref := issuePrefFromSite()
 	payCountry := strings.ToUpper(strings.TrimSpace(req.PaymentCountry))
+	// Grok 卡台开放多区（US/HK/NG/MX/BR/IL，币种恒 USD）：在区集合内照传，空或不认识的落 US
+	// （与卡台 applyFlatUSDPaymentRegion 同口径）。原来一律钉 US，其余五区的 Grok 码发不出来。
 	if product == "grok" {
+		payCountry = cardplatform.GrokPaymentCountry(payCountry)
+	}
+	if product == "claude" {
+		payCountry = "US"
+	}
+	// Nous/Hermes 恒价 USD：卡台对 nous 用的是 GPT 地区表（空=PH），这里显式钉 US，
+	// 与卡台前端的 fixedRegion US 一致，免得码上落成菲律宾。
+	if product == "nous" {
 		payCountry = "US"
 	}
 	if product == "x" {
@@ -213,6 +246,18 @@ func CardPlatformIssueCDKs(c *gin.Context) {
 	wirePlan := plan
 	if product == "grok" {
 		wirePlan = cardplatform.GrokIssuePlan(plan)
+	}
+	if product == "claude" {
+		wirePlan = cardplatform.ClaudeIssuePlan(plan)
+	}
+	if product == "gemini" {
+		wirePlan = cardplatform.GeminiIssuePlan(plan)
+	}
+	if product == "devin" {
+		wirePlan = cardplatform.DevinIssuePlan(plan)
+	}
+	if product == "nous" {
+		wirePlan = cardplatform.NousIssuePlan(plan)
 	}
 	if len(issuePrefs) > 0 {
 		res, err = cli.IssueCDKs(c.Request.Context(), wirePlan, req.Count, idem, issuePrefs[0])
@@ -1030,7 +1075,8 @@ func PublicCDKPreflight(c *gin.Context) {
 		}
 	}
 	sess := extractCredentialSession(body["credential"])
-	if sess != "" && !cardplatform.IsXPremiumCredential(sess) && !cardplatform.IsGrokCredential(sess) && (code != "" || tok != "") {
+	// 只给 GPT session 绑卡密（账单页查 ChatGPT 发票用）；X/Grok/Claude 等登录态不落本站库。
+	if sess != "" && !cardplatform.IsXPremiumCredential(sess) && !cardplatform.IsGrokCredential(sess) && !cardplatform.IsClaudeCredential(sess) && (code != "" || tok != "") {
 		if err := db.BindCDKSession(code, tok, sess); err != nil {
 			log.Printf("[cdk-preflight] bind session failed code=%s tok=%s: %v", code, shortTok(tok), err)
 		}
@@ -1161,6 +1207,78 @@ func PublicCDKResultByCode(c *gin.Context) {
 	}
 
 	c.JSON(st, payload)
+}
+
+// resolveRedemptionToken 优先用显式 token；为空时用卡密反查本站绑定（与 result-by-code 同源）。
+func resolveRedemptionToken(token, code string) string {
+	token = strings.TrimSpace(token)
+	if token != "" {
+		return token
+	}
+	code = strings.TrimSpace(code)
+	if code == "" {
+		return ""
+	}
+	if bind, err := db.GetBindingByCDK(code); err == nil && bind != nil {
+		return strings.TrimSpace(bind.RedemptionToken)
+	}
+	return ""
+}
+
+// PublicCDKNativeCaptchaParams GET /api/v1/public/cdk/native-captcha/params?token=（或 ?code=）
+// 客户自过码（browser_native）：取回卡台按 redemption_token 下发的 Stripe 交接参数
+// （paymentIntentId / publishableKey / clientSecret / last4 / expiresAt）。
+// ★clientSecret 只透传给该兑换者浏览器，本站不落库、不记日志★。
+func PublicCDKNativeCaptchaParams(c *gin.Context) {
+	token := resolveRedemptionToken(c.Query("token"), nonEmptyQuery(c, "code", "cdk_code"))
+	if token == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "token required"})
+		return
+	}
+	cli := cardplatform.NewFromSettings()
+	st, raw, err := cli.NativeCaptchaParams(c.Request.Context(), token, deviceFrom(c))
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	proxyPublicJSON(c, st, raw)
+}
+
+// PublicCDKNativeCaptchaComplete POST /api/v1/public/cdk/native-captcha/complete body {token}（或 {code}）
+// 客户在自己浏览器完成 handleNextAction 后回传，卡台据此推进订单；原样透回更新后的订单状态。
+func PublicCDKNativeCaptchaComplete(c *gin.Context) {
+	var body map[string]any
+	_ = c.ShouldBindJSON(&body)
+	token := resolveRedemptionToken(str(body["token"]), firstNonEmpty(str(body["code"]), c.Query("code")))
+	if token == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "token required"})
+		return
+	}
+	cli := cardplatform.NewFromSettings()
+	st, raw, err := cli.CompleteNativeCaptcha(c.Request.Context(), token, deviceFrom(c))
+	if err != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"error": err.Error()})
+		return
+	}
+	proxyPublicJSON(c, st, raw)
+}
+
+func nonEmptyQuery(c *gin.Context, keys ...string) string {
+	for _, k := range keys {
+		if v := strings.TrimSpace(c.Query(k)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func shortTok(tok string) string {
@@ -1339,8 +1457,14 @@ func extractCredentialSession(cred any) string {
 					return ""
 				}
 			}
+			return s
 		}
-		return s
+		// 非 JSON 只认 GPT 的裸五段 JWE。其它产品的登录态（Gemini cookie 串、Devin auth1_、
+		// Hermes nas-session / 邮箱----链接、账号密码…）都不是 GPT session，不落本站库。
+		if strings.HasPrefix(s, "eyJ") && len(strings.Split(s, ".")) == 5 {
+			return s
+		}
+		return ""
 	}
 	// 不再单独接受 accessToken 字段
 	return ""

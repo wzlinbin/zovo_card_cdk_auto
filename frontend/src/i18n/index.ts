@@ -1,6 +1,8 @@
 import { createI18n } from 'vue-i18n'
 import zh from './locales/zh'
 import en from './locales/en'
+// 东方意象兑换页展示层（移植自 autocard，原作者授权开源使用）的文案：m19 / learn / feedback.clock / rp
+import { presentationMessages } from '../redeem-presentation/i18n/messages'
 
 export type AppLocale = 'zh' | 'en'
 
@@ -9,8 +11,11 @@ const STORAGE_KEY = 'locale'
 function detectLocale(): AppLocale {
   const saved = localStorage.getItem(STORAGE_KEY)
   if (saved === 'zh' || saved === 'en') return saved
-  // 跟随浏览器：非中文默认英文
-  return navigator.language && navigator.language.toLowerCase().startsWith('zh') ? 'zh' : 'zh'
+  // 没手动选过：跟随浏览器首选语言——中文(zh / zh-CN / zh-TW / zh-HK…)用中文，其它一律英文
+  const prefs = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language])
+    .filter(Boolean)
+    .map((l) => String(l).toLowerCase())
+  return prefs.length && prefs[0].startsWith('zh') ? 'zh' : 'en'
 }
 
 const locale = detectLocale()
@@ -21,7 +26,7 @@ export const i18n = createI18n({
   globalInjection: true,
   locale,
   fallbackLocale: 'zh',
-  messages: { zh, en },
+  messages: { zh: { ...zh, ...presentationMessages.zh }, en: { ...en, ...presentationMessages.en } },
 })
 
 export function setLocale(next: AppLocale) {

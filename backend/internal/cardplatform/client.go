@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -17,6 +18,42 @@ import (
 
 	"github.com/tuzi/cdk-recharge-system/internal/db"
 )
+
+// RedactUpstreamDomains 抹掉文案里的上游(卡台)域名/URL —— 这是白标站,不能把
+// zovocard 暴露给兑换者。保留底层原因(超时/连接拒绝等)便于排查。供其它包(handler)复用。
+func RedactUpstreamDomains(s string) string { return redactUpstreamDomains(s) }
+
+func redactUpstreamDomains(s string) string {
+	for _, d := range []string{
+		"https://sandbox.zovocard.com", "https://zovocard.com",
+		"http://sandbox.zovocard.com", "http://zovocard.com",
+		"sandbox.zovocard.com", "zovocard.com",
+	} {
+		s = strings.ReplaceAll(s, d, "上游服务")
+	}
+	return s
+}
+
+// sanitizeUpstreamErr 脱敏上游调用错误。Go 的 *url.Error 会把目标 URL 带进 Error()
+// (如 Post "https://zovocard.com/api/v1/cdk/preflight": ...),直接回给前端会泄露上游域名。
+// 这里对 url.Error 整段去掉 URL 只留操作+原因;其它错误兜底按裸域名替换。
+func sanitizeUpstreamErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		reason := "请求失败"
+		if ue.Err != nil {
+			reason = redactUpstreamDomains(ue.Err.Error())
+		}
+		return fmt.Errorf("%s 上游服务：%s", ue.Op, reason)
+	}
+	if red := redactUpstreamDomains(err.Error()); red != err.Error() {
+		return errors.New(red)
+	}
+	return err
+}
 
 const defaultBase = "https://zovocard.com"
 
@@ -138,7 +175,7 @@ func (c *Client) doOpenAPIWithClient(ctx context.Context, httpc *http.Client, me
 	}
 	resp, err := httpc.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, sanitizeUpstreamErr(err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
@@ -204,6 +241,9 @@ type PlanRegistryItem struct {
 	// 代理看不到「这张码兑换时要垫 ₱565」，把点数当成一美元不到的东西发。
 	CheckoutCurrency    string `json:"checkout_currency"`
 	CheckoutAmountMinor int64  `json:"checkout_amount_minor"`
+	// Purchasable 卡台注册表的「能不能买」：false = 卡台灰置（即将上线/暂停），非 GPT 产品线
+	// 发码时卡台 requireDirectPlanPurchasableFor 会拒。老版本卡台没有这个字段 → nil → 当作可买。
+	Purchasable *bool `json:"purchasable,omitempty"`
 }
 
 // PaymentRegion 卡台支持的付款地区。发码时可以指定，指定了兑换就按这个区付款。
@@ -213,6 +253,8 @@ type PaymentRegion struct {
 }
 
 type PlansResponse struct {
+	// Product 本次查询的产品线（gpt/x/grok/claude/gemini/devin/nous），只在本站内部用。
+	Product  string              `json:"-"`
 	Version  int64               `json:"version"`
 	Plans    map[string]PlanInfo `json:"plans"`
 	Registry []PlanRegistryItem  `json:"registry,omitempty"`
@@ -227,8 +269,8 @@ type PlansResponse struct {
 // 卡台返回 PaymentConfig：version + plans[key].serviceFeeUsdMinor
 func (c *Client) GetPlans(ctx context.Context, products ...string) (*PlansResponse, error) {
 	product := "gpt"
-	if len(products) > 0 && (products[0] == "x" || products[0] == "grok") {
-		product = products[0]
+	if len(products) > 0 && IsDirectProduct(products[0]) {
+		product = strings.ToLower(strings.TrimSpace(products[0]))
 	}
 	path := "/gpt-direct/plans"
 	if product != "gpt" {
@@ -243,7 +285,7 @@ func (c *Client) GetPlans(ctx context.Context, products ...string) (*PlansRespon
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return nil, err
 	}
-	out := &PlansResponse{Plans: map[string]PlanInfo{}}
+	out := &PlansResponse{Product: product, Plans: map[string]PlanInfo{}}
 	if v, ok := raw["version"]; ok {
 		var ver int64
 		_ = json.Unmarshal(v, &ver)
@@ -276,6 +318,7 @@ func (c *Client) GetPlans(ctx context.Context, products ...string) (*PlansRespon
 		if err2 := json.Unmarshal(data, &std); err2 != nil {
 			return nil, err
 		}
+		std.Product = product
 		return &std, nil
 	}
 	for k, m := range plansMap {
@@ -298,18 +341,38 @@ func (c *Client) GetPlans(ctx context.Context, products ...string) (*PlansRespon
 		p.MaxAmountMinor = jsonInt64(m, "maxAmountMinor", "max_amount_minor")
 		out.Plans[k] = p
 	}
-	if product == "x" {
-		all := out.Plans
-		out.Plans = map[string]PlanInfo{}
-		registry := []PlanRegistryItem{}
-		for _, entry := range out.Registry {
-			if info, ok := all["x_"+entry.Key]; ok && IsXPremiumPlan(entry.Key) {
-				info.Key = entry.Key
-				out.Plans[entry.Key] = info
-				registry = append(registry, entry)
-			}
+	if product == "gpt" {
+		return out, nil
+	}
+	// 非 GPT 产品线：卡台定价表键带 <product>_ 前缀（x_premium_monthly / grok_plus_monthly /
+	// claude_max_20x / gemini_ai_pro_monthly / devin_pro_monthly / nous_hermes_plus），
+	// 注册表是裸键。本站统一用裸键，按「<product>_ + 注册表裸键」取定价。
+	// ★2026-12-03 前只有 x/grok/claude 三条有这段归并★：Gemini 没有 → 定价表里找不到裸键 →
+	// SellablePlans 一个都不剩，后台「无法创建 cdk」。改成按产品通用，新产品线只需加进 directProducts。
+	all := out.Plans
+	out.Plans = map[string]PlanInfo{}
+	registry := []PlanRegistryItem{}
+	for _, entry := range out.Registry {
+		bare := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(entry.Key)), product+"_")
+		info, ok := all[product+"_"+bare]
+		if !ok {
+			continue
 		}
-		out.Registry = registry
+		// X 与 Grok 共用裸 premium_* 等键（2026-10-19 Grok 改名），各自再按本产品的档位判据过一道。
+		if product == "x" && !IsXPremiumPlan(bare) {
+			continue
+		}
+		if product == "grok" && !IsGrokPlan(product+"_"+bare) {
+			continue
+		}
+		info.Key = bare
+		entry.Key = bare
+		out.Plans[bare] = info
+		registry = append(registry, entry)
+	}
+	out.Registry = registry
+	switch product {
+	case "x":
 		regions := []PaymentRegion{}
 		for _, r := range out.PaymentRegions {
 			if country, err := XPaymentCountry(r.Country); err == nil && country == r.Country {
@@ -320,23 +383,12 @@ func (c *Client) GetPlans(ctx context.Context, products ...string) (*PlansRespon
 			regions = []PaymentRegion{{Country: "JP", Currency: "JPY"}}
 		}
 		out.PaymentRegions = regions
-	}
-	if product == "grok" {
-		// 与 X 同构：定价表键是 grok_monthly，注册表键是裸 monthly。本站统一用裸键。
-		all := out.Plans
-		out.Plans = map[string]PlanInfo{}
-		registry := []PlanRegistryItem{}
-		for _, entry := range out.Registry {
-			if info, ok := all["grok_"+entry.Key]; ok && IsGrokPlan(entry.Key) {
-				info.Key = entry.Key
-				out.Plans[entry.Key] = info
-				registry = append(registry, entry)
-			}
-		}
-		out.Registry = registry
-		// Grok 美元固定价：卡台兑换时一律按 US/USD 收单，别的地区选了也不生效。
+	case "grok", "claude", "nous":
+		// 美元固定价：卡台兑换时一律按 US/USD 收单（Grok/Claude 卡台强制；Nous 卡台
+		// 下发的是 GPT 地区表，但 Hermes 是恒价 USD、卡台前端也固定 US），别的地区选了也不生效。
 		out.PaymentRegions = []PaymentRegion{{Country: "US", Currency: "USD"}}
 	}
+	// gemini（US/JP）、devin（多区、恒 USD 注资）：地区清单以卡台下发为准，本站不另写一份。
 	return out, nil
 }
 
@@ -375,6 +427,30 @@ func (c *Client) GetBalance(ctx context.Context) (*BalanceResponse, error) {
 	var out BalanceResponse
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, err
+	}
+	return &out, nil
+}
+
+// SubscriptionCheckResult 订阅摘要 + 账单链接（由卡台服务端代查）。
+type SubscriptionCheckResult struct {
+	Summary  map[string]any   `json:"summary"`
+	Invoices []map[string]any `json:"invoices"`
+}
+
+// CheckSubscription POST /gpt-direct/subscription-check — 代查 ChatGPT 订阅 + 账单。
+// ★为什么走卡台而不本机直查★：自托管服务器 IP 直连 chatgpt.com 会被 Cloudflare
+// 挡成 401/403，账单永远查不到；卡台用共享出口服务端代查可避开。
+// tokenInput 可为 session JSON（含 accessToken）或裸 accessToken。
+// token 失效时卡台返回 code=400，doOpenAPI 转成 *APIError（Msg 含「token 可能已失效」）。
+func (c *Client) CheckSubscription(ctx context.Context, tokenInput string) (*SubscriptionCheckResult, error) {
+	data, err := c.doOpenAPI(ctx, http.MethodPost, "/gpt-direct/subscription-check",
+		map[string]string{"token_input": tokenInput}, "")
+	if err != nil {
+		return nil, err
+	}
+	var out SubscriptionCheckResult
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("解析账单查询结果失败: %w", err)
 	}
 	return &out, nil
 }
@@ -870,7 +946,7 @@ func (c *Client) doPublicCDK(ctx context.Context, method, path string, body any,
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return 0, nil, err
+		return 0, nil, sanitizeUpstreamErr(err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -893,6 +969,15 @@ func (c *Client) RecoverSubscription(ctx context.Context, body any, device strin
 	return recoveryClient.doPublicCDK(ctx, http.MethodPost, "/recover-subscription", body, device)
 }
 
+// GeminiLogin POST {public}/gemini-login：Gemini 码的账号密码登录，卡台以码主身份在服务端登录 Google
+// 换 cookie（可能 1-2 分钟），所以超时放宽到 180s。账密只透传，本站不记录。
+func (c *Client) GeminiLogin(ctx context.Context, body any, device string) (int, json.RawMessage, error) {
+	copyClient := *c.client
+	copyClient.Timeout = 180 * time.Second
+	loginClient := &Client{cfg: c.cfg, client: &copyClient}
+	return loginClient.doPublicCDK(ctx, http.MethodPost, "/gemini-login", body, device)
+}
+
 func (c *Client) Redeem(ctx context.Context, body any, device string) (int, json.RawMessage, error) {
 	return c.doPublicCDK(ctx, http.MethodPost, "/redeem", body, device)
 }
@@ -901,6 +986,33 @@ func (c *Client) Result(ctx context.Context, token, device string) (int, json.Ra
 	q := url.Values{}
 	q.Set("token", token)
 	return c.doPublicCDK(ctx, http.MethodGet, "/result?"+q.Encode(), nil, device)
+}
+
+// NativeCaptchaParams 客户自过码（browser_native）所需的 Stripe 交接参数。
+// 卡台按 redemption_token 作用域返回；clientSecret 只流向该兑换者的浏览器，
+// ★本站永不落库、永不记日志★（与 sessionKey/卡号同级敏感）。
+// 这里保留结构定义只为标注上游响应形状，实际 BFF 透传走 doPublicCDK 原样转发，
+// 避免二次序列化丢掉上游将来新增的字段。
+type NativeCaptchaParams struct {
+	PaymentIntentId string `json:"paymentIntentId"`
+	PublishableKey  string `json:"publishableKey"`
+	ClientSecret    string `json:"clientSecret"`
+	Last4           string `json:"last4"`
+	ExpiresAt       int64  `json:"expiresAt"`
+}
+
+// NativeCaptchaParams GET /native-captcha/params?token= — 取客户自过码的 Stripe 交接参数。
+// 与 Result 同构：原样回传上游 JSON（含 clientSecret），由 BFF 透传给兑换者浏览器。
+func (c *Client) NativeCaptchaParams(ctx context.Context, token, device string) (int, json.RawMessage, error) {
+	q := url.Values{}
+	q.Set("token", token)
+	return c.doPublicCDK(ctx, http.MethodGet, "/native-captcha/params?"+q.Encode(), nil, device)
+}
+
+// CompleteNativeCaptcha POST /native-captcha/complete body {token} — 客户在自己浏览器过码后回传，
+// 卡台据此推进订单。返回更新后的订单状态，原样透回。
+func (c *Client) CompleteNativeCaptcha(ctx context.Context, token, device string) (int, json.RawMessage, error) {
+	return c.doPublicCDK(ctx, http.MethodPost, "/native-captcha/complete", map[string]string{"token": token}, device)
 }
 
 // MinorToUSD 美分 → 美元展示

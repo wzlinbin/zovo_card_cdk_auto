@@ -17,12 +17,17 @@ globalThis.fetch=async(path,init)=>{
  return {ok:true,text:async()=>JSON.stringify({code:0,data:body})}
 }
 const mocks={
- 'vue-router':'export const useRoute=()=>({query:{}})',
+ 'vue-router':'export const useRoute=()=>({query:{}});export const useRouter=()=>({push(){}})',
  'vue-i18n':'export const useI18n=()=>({t:k=>k})',
  '../../lib/dialog':'export const dialog={confirm:globalThis.__graceTest.confirm,toast(){}}',
  '../../components/LanguageToggle.vue':'export default {}',
  '../../components/ThemeToggle.vue':'export default {}',
  '../../components/RedeemModeTabs.vue':'export default {}',
+ '../../components/UserPageHeader.vue':'export default {}',
+ '../../components/GeminiCredentialForm.vue':'export default {}',
+ '../../components/GeminiDetectNote.vue':'export default {}',
+ '../../redeem-presentation/components/RedeemPresentation.vue':'export default {}',
+ '../../redeem-presentation/utils/publicPresentation':'export const publicContent={value:{copy:{}}}',
 }
 const {descriptor}=parse(readFileSync(resolve(root,'src/views/user/RechargeView.vue'),'utf8'))
 const compiled=compileScript(descriptor,{id:'grace-test'})
