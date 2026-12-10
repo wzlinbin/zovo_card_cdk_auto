@@ -256,6 +256,9 @@ docker-compose logs -f frontend
 **Q: 默认管理员账户是什么？**
 初始化时需要手动创建或通过数据库脚本创建。
 
+git pull origin master
+docker compose up -d --build
+
 ## 贡献
 
 欢迎提交 Issue 和 Pull Request！
